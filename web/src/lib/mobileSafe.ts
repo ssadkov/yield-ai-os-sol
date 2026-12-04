@@ -314,9 +314,11 @@ export async function kaminoDepositPlan(connection: Connection, network: MobileN
     rent += Math.max(0, ataRent - (sharesInfo?.lamports ?? 0));
     instructions.push(createAssociatedTokenAccountIdempotentInstruction(owner, checked.sharesAta, a.safe, sharesMint));
   }
+  const [depositConfig] = PublicKey.findProgramAddressSync([Buffer.from("config")], a.program);
   instructions.push(new TransactionInstruction({ programId: a.program, data: instructionCoder.encode("kamino_deposit", { amount: new BN(amount.toString()) }), keys: [
     { pubkey: owner, isSigner: true, isWritable: false }, { pubkey: a.safe, isSigner: false, isWritable: true },
     { pubkey: a.registry, isSigner: false, isWritable: false },
+    { pubkey: depositConfig, isSigner: false, isWritable: false },
     { pubkey: new PublicKey(MOBILE_KAMINO.program), isSigner: false, isWritable: false }, ...checked.accounts,
   ] }));
   if (needsTemporary) instructions.push(allocation(original));
@@ -358,6 +360,20 @@ export function checkedKaminoWithdrawal(bundle: WithdrawalBundle, safe: PublicKe
   if (!Array.isArray(bundle.lookupTables) || bundle.lookupTables.length > 4) return invalid();
   const lookupTables = bundle.lookupTables.map((s) => { try { const key = new PublicKey(s); if (String(key) !== s) return invalid(); return key; } catch { return invalid(); } });
   return { shares, fromReserve, accounts, lookupTables, sharesAta };
+}
+
+/** 50 bps under the live share price. Missing price refuses the plan. */
+async function kaminoMinUsdcOut(shares: bigint): Promise<bigint> {
+  let body: { tokensPerShare?: unknown };
+  try {
+    const response = await fetch(`https://api.kamino.finance/kvaults/${MOBILE_KAMINO.vault}/metrics`, { cache: "no-store", signal: AbortSignal.timeout(15_000) });
+    if (!response.ok) fail("KAMINO_UNAVAILABLE", "Kamino price is unavailable", 502);
+    body = await response.json();
+  } catch { return fail("KAMINO_UNAVAILABLE", "Kamino price is unavailable", 502); }
+  const tokensPerShare = Number(body.tokensPerShare);
+  if (!Number.isFinite(tokensPerShare) || tokensPerShare <= 0 || shares <= BigInt(0)) fail("KAMINO_UNAVAILABLE", "Kamino price is unavailable", 502);
+  const estimated = BigInt(Math.floor(Number(shares) * tokensPerShare));
+  return estimated * BigInt(9_950) / BigInt(10_000);
 }
 
 /** Build one confirmed-state redemption leg. It never guesses a later USDC transfer amount. */
@@ -403,7 +419,8 @@ export async function kaminoWithdrawalPlan(connection: Connection, network: Mobi
   const treasuryInfo = treasurySnapshot.value[0];
   tokenBalance(treasuryAta, treasuryInfo, cfg.treasury, a.mint);
   const rent = uninitialized(treasuryInfo) ? Math.max(0, await connection.getMinimumBalanceForRentExemption(ACCOUNT_SIZE) - (treasuryInfo?.lamports ?? 0)) : 0;
-  const instructions = [createAssociatedTokenAccountIdempotentInstruction(owner, treasuryAta, cfg.treasury, a.mint), new TransactionInstruction({ programId: a.program, data: instructionCoder.encode("kamino_withdraw", { shares: new BN(leg.shares.toString()), from_reserve: leg.fromReserve }), keys: [
+  const minUsdcOut = await kaminoMinUsdcOut(leg.shares);
+  const instructions = [createAssociatedTokenAccountIdempotentInstruction(owner, treasuryAta, cfg.treasury, a.mint), new TransactionInstruction({ programId: a.program, data: instructionCoder.encode("kamino_withdraw", { shares: new BN(leg.shares.toString()), from_reserve: leg.fromReserve, min_usdc_out: new BN(minUsdcOut.toString()) }), keys: [
     { pubkey: owner, isSigner: true, isWritable: false }, { pubkey: a.safe, isSigner: false, isWritable: true }, { pubkey: a.registry, isSigner: false, isWritable: false }, { pubkey: config, isSigner: false, isWritable: false }, { pubkey: treasuryAta, isSigner: false, isWritable: true }, { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false }, { pubkey: new PublicKey(MOBILE_KAMINO.program), isSigner: false, isWritable: false }, ...leg.accounts,
   ] })];
   const plan = await ownerPlan(connection, network, owner, { ...state, slot: Math.max(snapshot.context.slot, treasurySnapshot.context.slot) }, rent, instructions, "kamino_redeem", "Redeem Kamino shares into Safe USDC", tables, 400_000);

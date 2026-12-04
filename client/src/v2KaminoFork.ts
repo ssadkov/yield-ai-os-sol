@@ -159,7 +159,7 @@ async function run() {
   console.log(`safe ${safe.toBase58()} usdc ${(await getAccount(connection, safeUsdc)).amount}`);
 
   const agentDeposit = (amount: bigint, replace: Record<number, PublicKey> = {}, signer = agent) => methods.kaminoDeposit(new BN(amount.toString()))
-    .accounts({ authority: signer.publicKey, vault: safe, executorRegistry })
+    .accounts({ authority: signer.publicKey, vault: safe, executorRegistry, config })
     .remainingAccounts([...remaining(kvDeposit, replace), { pubkey: executorLimits, isSigner: false, isWritable: true }])
     .preInstructions([cu]).signers([signer]).rpc();
   const setLimits = (action: number, daily: number, principal: number) => methods.setExecutorLimits(
@@ -169,7 +169,7 @@ async function run() {
 
   await expectFailure("deposit above 60% target", () => agentDeposit(BigInt(60_000_001)), /AllocationExceeded/);
   await expectFailure("executor cannot omit limits tail", () => methods.kaminoDeposit(new BN(1_000_000))
-    .accounts({ authority: agent.publicKey, vault: safe, executorRegistry })
+    .accounts({ authority: agent.publicKey, vault: safe, executorRegistry, config })
     .remainingAccounts(remaining(kvDeposit)).preInstructions([cu]).signers([agent]).rpc(), /InvalidExecutorLimits|ExecutorLimitsMissing/);
   await setLimits(50_000_000, 100_000_000, 100_000_000);
   await expectFailure("executor action cap", () => agentDeposit(BigInt(60_000_000)), /ExecutorActionLimit/);
@@ -204,13 +204,13 @@ async function run() {
     .accounts({ authority: owner.publicKey, vault: safe })
     .remainingAccounts([{ pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
       ...sharesTransfer.keys.map((k) => ({ ...k, isSigner: false }))])
-    .signers([owner]).rpc(), /UseDedicatedInstruction/);
+    .signers([owner]).rpc(), /CpiProgramBlocked/);
 
   const principalAfterDeposit = BigInt((await (program.account as any).vault.fetch(safe)).routePrincipal[0].toString());
   console.log(`  Kamino principal tracked: ${principalAfterDeposit}`);
   assert.equal(principalAfterDeposit, BigInt(60_000_000));
 
-  const agentWithdraw = (amount: bigint, replace: Record<number, PublicKey> = {}) => methods.kaminoWithdraw(new BN(amount.toString()), false)
+  const agentWithdraw = (amount: bigint, replace: Record<number, PublicKey> = {}) => methods.kaminoWithdraw(new BN(amount.toString()), false, new BN(1))
     .accounts({ authority: agent.publicKey, vault: safe, executorRegistry, config, treasuryUsdcAta: treasuryUsdc, tokenProgram: TOKEN_PROGRAM_ID })
     .remainingAccounts([...remaining(kvWithdraw, replace), { pubkey: executorLimits, isSigner: false, isWritable: true }])
     .preInstructions([cu]).signers([agent]).rpc();
@@ -227,11 +227,11 @@ async function run() {
   await agentWithdraw(shares);
   // Existing production owner clients use the original account list without a limits PDA.
   await methods.kaminoDeposit(new BN(1_000_000))
-    .accounts({ authority: owner.publicKey, vault: safe, executorRegistry })
+    .accounts({ authority: owner.publicKey, vault: safe, executorRegistry, config })
     .remainingAccounts(remaining(kvDeposit)).preInstructions([cu]).signers([owner]).rpc();
   const ownerRoundTripShares = (await getAccount(connection, safeShares)).amount;
   assert(ownerRoundTripShares > BigInt(0));
-  await methods.kaminoWithdraw(new BN(ownerRoundTripShares.toString()), false)
+  await methods.kaminoWithdraw(new BN(ownerRoundTripShares.toString()), false, new BN(0))
     .accounts({ authority: owner.publicKey, vault: safe, executorRegistry, config,
       treasuryUsdcAta: treasuryUsdc, tokenProgram: TOKEN_PROGRAM_ID })
     .remainingAccounts(remaining(kvWithdraw)).preInstructions([cu]).signers([owner]).rpc();

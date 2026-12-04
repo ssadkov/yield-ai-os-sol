@@ -13,7 +13,7 @@ import {
   ixInitialize, ixSetAllocation, ixSetExecutorLimits, ixSyncExecutor, ixWithdraw, ixWithdrawExcessLamports, readSafe, sendOwnerTransaction,
   readExecutorLimits, readExecutorRegistry,
   safeCreationCostLamports, fetchKaminoAccounts, fetchKaminoMetrics, fetchKaminoWithdrawalPlan,
-  ixKaminoDeposit, ixKaminoWithdraw, loadLookupTables,
+  ixKaminoDeposit, ixKaminoWithdraw, kaminoMinUsdcOut, loadLookupTables,
   KAMINO_SHARES_MINT, MAX_ROUTES, MIN_FEE_LAMPORTS, ROUTE_KAMINO_USDC, ROUTES,
   type ExecutorLimitsState, type ExecutorRegistryState, type KaminoMetrics, type SafeState, type SafeToken,
 } from "@/lib/safeV2";
@@ -197,8 +197,10 @@ export function SafeV2Panel() {
   }
   async function buildKaminoWithdrawAll() {
     if (!publicKey) return [];
+    if (!kaminoMetrics) throw new Error("Kamino price is unavailable");
     const plan = await fetchKaminoWithdrawalPlan(publicKey, kaminoShares);
-    return { instructions: await ixKaminoWithdraw(connection, publicKey, plan), lookupTables: await loadLookupTables(connection, plan.lookupTables) };
+    const min = kaminoMinUsdcOut(kaminoShares, kaminoMetrics.tokensPerShare);
+    return { instructions: await ixKaminoWithdraw(connection, publicKey, plan, min), lookupTables: await loadLookupTables(connection, plan.lookupTables) };
   }
 
   const emptyTokens = safe?.tokens.filter((token) => token.amount === BigInt(0)) ?? [];
@@ -243,7 +245,11 @@ export function SafeV2Panel() {
         if (!isMainnet) throw new Error("Kamino withdrawal requires Solana Mainnet");
         if (step >= 8) throw new Error("Kamino needs more than eight withdrawal steps; retry after refreshing the Safe");
         const plan = await fetchKaminoWithdrawalPlan(publicKey, shares);
-        const instructions = await ixKaminoWithdraw(connection, publicKey, { ...plan, withdrawals: [plan.withdrawals[0]] });
+        if (!kaminoMetrics) throw new Error("Kamino price is unavailable");
+        const legShares = BigInt(plan.withdrawals[0].shares);
+        const pricedShares = legShares === (BigInt(1) << BigInt(64)) - BigInt(1) ? shares : legShares;
+        const min = kaminoMinUsdcOut(pricedShares, kaminoMetrics.tokensPerShare);
+        const instructions = await ixKaminoWithdraw(connection, publicKey, { ...plan, withdrawals: [plan.withdrawals[0]] }, min);
         const lookupTables = await loadLookupTables(connection, plan.lookupTables);
         const signature = await sendOwnerTransaction({ connection, adapter: wallet.adapter, owner: publicKey,
           instructions, lookupTables, onStatus: say });

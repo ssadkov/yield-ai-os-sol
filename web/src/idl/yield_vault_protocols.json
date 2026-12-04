@@ -64,12 +64,142 @@
       "args": []
     },
     {
+      "name": "close_exponent_position",
+      "discriminator": [
+        40,
+        129,
+        1,
+        192,
+        127,
+        218,
+        121,
+        177
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "owner"
+              }
+            ]
+          }
+        },
+        {
+          "name": "position",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  101,
+                  120,
+                  112,
+                  111,
+                  110,
+                  101,
+                  110,
+                  116,
+                  95,
+                  112,
+                  111,
+                  115,
+                  105,
+                  116,
+                  105,
+                  111,
+                  110
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              },
+              {
+                "kind": "const",
+                "value": [
+                  98,
+                  226,
+                  162,
+                  118,
+                  133,
+                  187,
+                  204,
+                  50,
+                  224,
+                  196,
+                  212,
+                  183,
+                  223,
+                  190,
+                  143,
+                  17,
+                  90,
+                  106,
+                  25,
+                  10,
+                  42,
+                  120,
+                  18,
+                  86,
+                  57,
+                  61,
+                  137,
+                  7,
+                  35,
+                  7,
+                  236,
+                  124
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "onyc"
+        },
+        {
+          "name": "pt"
+        },
+        {
+          "name": "sy"
+        },
+        {
+          "name": "yt"
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "close_safe",
       "docs": [
         "Owner-only: close the Safe account and return all its lamports to the owner.",
-        "Token accounts cannot be enumerated on-chain; the client must close or empty them first.",
-        "Anything left behind stays recoverable: the PDA is derived from the owner, and",
-        "`initialize` accepts an existing USDC ATA, so re-initializing restores control."
+        "The client must pass the canonical Kamino shares ATA and the Exponent position PDA,",
+        "even when those accounts are empty. A nonempty shares balance or `tracked_pt > 0`",
+        "refuses the close, so a later `initialize` cannot zero `route_principal` under an",
+        "open position. An executor-limits account, when passed, is closed to the owner too."
       ],
       "discriminator": [
         79,
@@ -8352,6 +8482,27 @@
               }
             ]
           }
+        },
+        {
+          "name": "config",
+          "docs": [
+            "Current performance fee. A deposit locks this rate for the USDC added in this call."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
         }
       ],
       "args": [
@@ -8476,6 +8627,10 @@
         {
           "name": "from_reserve",
           "type": "bool"
+        },
+        {
+          "name": "min_usdc_out",
+          "type": "u64"
         }
       ]
     },
@@ -10303,6 +10458,41 @@
       "code": 6026,
       "name": "ExecutorPositionLimit",
       "msg": "Executor deposit exceeds the Safe's principal limit"
+    },
+    {
+      "code": 6027,
+      "name": "LamportsUnderflow",
+      "msg": "Lamports underflow"
+    },
+    {
+      "code": 6028,
+      "name": "LamportsOverflow",
+      "msg": "Lamports overflow"
+    },
+    {
+      "code": 6029,
+      "name": "PrincipalUnderflow",
+      "msg": "Principal underflow"
+    },
+    {
+      "code": 6030,
+      "name": "MinUsdcOutNotMet",
+      "msg": "Kamino returned less USDC than min_usdc_out"
+    },
+    {
+      "code": 6031,
+      "name": "CpiProgramBlocked",
+      "msg": "Generic CPI cannot target Token, System, loaders, or a route program"
+    },
+    {
+      "code": 6032,
+      "name": "SafeNotEmpty",
+      "msg": "Safe still has Kamino shares or Exponent PT"
+    },
+    {
+      "code": 6033,
+      "name": "InvalidState",
+      "msg": "Vault account has an unexpected size"
     }
   ],
   "types": [

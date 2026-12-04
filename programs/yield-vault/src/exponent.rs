@@ -39,8 +39,9 @@ fn ata(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
 pub fn protected_mint(mint: &Pubkey) -> bool { [ONYC, PT, SY, YT].contains(mint) }
 pub fn protect_generic(vault: &Vault, rem: &[AccountInfo]) -> Result<()> {
     for a in rem {
-        require!(![CORE, CLMM, GENERIC_SY].contains(&a.key()), ExponentError::ProtectedAsset);
-        if *a.owner == token::ID && a.data_len() == 165 {
+        require!(![CORE, CLMM, GENERIC_SY, ORCA].contains(&a.key()), ExponentError::ProtectedAsset);
+        let token_account = *a.owner == token::ID || *a.owner == anchor_spl::token_2022::ID;
+        if token_account && a.data_len() >= 165 {
             let d=a.try_borrow_data()?;
             let mint=Pubkey::new_from_array(d[0..32].try_into().unwrap());
             let owner=Pubkey::new_from_array(d[32..64].try_into().unwrap());
@@ -493,6 +494,43 @@ pub fn exit<'info>(ctx: Context<'_, '_, 'info, 'info, ExponentAction<'info>>, or
     ctx.accounts.vault.route_principal[ROUTE_ONYC]=p.principal_usdc;ctx.accounts.vault.last_rebalance_ts=now.unix_timestamp;
     emit!(ExponentExit{safe:ctx.accounts.vault.key(),market:CORE_VAULT,redeem,output_mint:if for_onyc {ONYC} else {USDC},pt_burned:order.amount,
         onyc_received:base_in,usdc_received:received,basis_usdc:basis,fee_usdc:fee,slot:now.slot});
+    Ok(())
+}
+
+#[derive(Accounts)]
+pub struct CloseExponentPosition<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    #[account(mut, seeds=[b"vault", owner.key().as_ref()], bump=vault.bump, has_one=owner)]
+    pub vault: Account<'info, Vault>,
+    #[account(mut, close=owner, seeds=[b"exponent_position", vault.key().as_ref(), CORE_VAULT.as_ref()],
+        bump=position.bump, constraint=position.safe == vault.key() && position.fee_bps == PILOT_FEE_BPS)]
+    pub position: Account<'info, ExponentPosition>,
+    /// CHECK: canonical Safe ONyc account. Missing or empty is fine; a balance is not.
+    pub onyc: AccountInfo<'info>,
+    /// CHECK: canonical Safe PT account.
+    pub pt: AccountInfo<'info>,
+    /// CHECK: canonical Safe SY account. At most the route's dust may remain.
+    pub sy: AccountInfo<'info>,
+    /// CHECK: canonical Safe YT account.
+    pub yt: AccountInfo<'info>,
+}
+
+pub fn close_position(ctx: Context<CloseExponentPosition>) -> Result<()> {
+    require!(ctx.accounts.position.tracked_pt == 0, ExponentError::Residual);
+    require!(ctx.accounts.vault.route_principal[ROUTE_ONYC] == ctx.accounts.position.principal_usdc, ExponentError::InvalidState);
+    let safe = ctx.accounts.vault.key();
+    let limits = [
+        (&ctx.accounts.onyc, ata(&safe, &ONYC), 0u64),
+        (&ctx.accounts.pt, ata(&safe, &PT), 0),
+        (&ctx.accounts.sy, ata(&safe, &SY), MAX_SY_DUST),
+        (&ctx.accounts.yt, ata(&safe, &YT), 0),
+    ];
+    for (info, expected, max_amount) in limits {
+        require_keys_eq!(info.key(), expected, ExponentError::InvalidAccounts);
+        require!(super::passed_token_amount(info, &safe)? <= max_amount, ExponentError::Residual);
+    }
+    ctx.accounts.vault.route_principal[ROUTE_ONYC] = 0;
     Ok(())
 }
 

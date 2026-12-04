@@ -28,6 +28,7 @@ export async function buildPilotDeposit() {
   const connection = new Connection(endpoint, "finalized");
   if (await connection.getGenesisHash() !== MAINNET_GENESIS) throw new Error("RPC is not Solana Mainnet");
   const [registry] = PublicKey.findProgramAddressSync([Buffer.from("executor_registry")], PROGRAM);
+  const [config] = PublicKey.findProgramAddressSync([Buffer.from("config")], PROGRAM);
   const [limits] = PublicKey.findProgramAddressSync([Buffer.from("executor_limits"), new PublicKey(SAFE).toBuffer()], PROGRAM);
   const idl = JSON.parse(readFileSync(resolve(import.meta.dirname, "../../web/src/idl/yield_vault.json"), "utf8")) as Idl;
   if (idl.address !== PROGRAM.toBase58()) throw new Error("Bundled IDL program mismatch");
@@ -54,7 +55,7 @@ export async function buildPilotDeposit() {
     signAllTransactions: async <T,>(txs: T[]) => txs };
   const program = new Program(idl, new AnchorProvider(connection, wallet as never, { commitment: "finalized" }));
   const ix = await program.methods.kaminoDeposit(new BN(AMOUNT_RAW))
-    .accountsPartial({ authority: EXECUTOR, vault: new PublicKey(SAFE), executorRegistry: registry })
+    .accountsPartial({ authority: EXECUTOR, vault: new PublicKey(SAFE), executorRegistry: registry, config })
     .remainingAccounts([
       { pubkey: KAMINO, isSigner: false, isWritable: false },
       ...quoted.accounts.map((account) => ({ pubkey: new PublicKey(account.address),

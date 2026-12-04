@@ -12,6 +12,7 @@ import bs58 from "bs58";
 import idlJson from "@/idl/yield_vault.json";
 import { USDC_MINT } from "./constants";
 import { deriveVaultPda, resolveTransferHookAccounts } from "./vault";
+import { positionAddress } from "./exponentV2";
 
 export const DEVNET_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 export const MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
@@ -357,11 +358,17 @@ export async function ixWithdrawExcessLamports(connection: Connection, owner: Pu
 export async function ixCloseSafe(connection: Connection, owner: PublicKey) {
   const [vault] = deriveVaultPda(owner);
   const [policy] = deriveExecutorLimitsPda(owner);
-  const builder = program(connection, owner).methods.closeSafe().accountsPartial({ owner, vault });
+  const sharesAta = getAssociatedTokenAddressSync(KAMINO_SHARES_MINT, vault, true);
+  const position = positionAddress(vault);
+  const remaining = [
+    { pubkey: sharesAta, isSigner: false, isWritable: false },
+    { pubkey: position, isSigner: false, isWritable: false },
+  ];
   if (await connection.getAccountInfo(policy, "confirmed")) {
-    builder.remainingAccounts([{ pubkey: policy, isSigner: false, isWritable: true }]);
+    remaining.push({ pubkey: policy, isSigner: false, isWritable: true });
   }
-  return builder.instruction();
+  return program(connection, owner).methods.closeSafe().accountsPartial({ owner, vault })
+    .remainingAccounts(remaining).instruction();
 }
 
 /** Kamino accounts for this Safe from our server proxy (the Kamino API builds them for the Safe PDA). */
@@ -398,18 +405,28 @@ function kaminoRemaining(kamino: Pick<KaminoAccounts, "accounts">) {
 export async function ixKaminoDeposit(connection: Connection, owner: PublicKey, amount: bigint, kamino: KaminoAccounts) {
   const [vault] = deriveVaultPda(owner);
   const [executorRegistry] = deriveExecutorRegistryPda();
+  const [config] = PublicKey.findProgramAddressSync([Buffer.from("config")], new PublicKey(idlJson.address));
   const safeShares = getAssociatedTokenAddressSync(KAMINO_SHARES_MINT, vault, true);
   return [
     createAssociatedTokenAccountIdempotentInstruction(owner, safeShares, vault, KAMINO_SHARES_MINT),
     await program(connection, owner).methods.kaminoDeposit(new BN(amount.toString()))
-      .accountsPartial({ authority: owner, vault, executorRegistry })
+      .accountsPartial({ authority: owner, vault, executorRegistry, config })
       .remainingAccounts(kaminoRemaining(kamino))
       .instruction(),
   ];
 }
 
+/** 50 bps under a share-price estimate. Split across legs by the shares each leg burns. */
+export function kaminoMinUsdcOut(shares: bigint, tokensPerShare: number): bigint {
+  if (!Number.isFinite(tokensPerShare) || tokensPerShare <= 0 || shares <= BigInt(0)) {
+    throw new Error("Kamino price is unavailable");
+  }
+  const estimated = BigInt(Math.floor(Number(shares) * tokensPerShare));
+  return estimated * BigInt(9_950) / BigInt(10_000);
+}
+
 /** Owner redeems `shares` back into the Safe; the performance fee on any gain goes to the configured treasury. */
-export async function ixKaminoWithdraw(connection: Connection, owner: PublicKey, plan: KaminoWithdrawalPlan) {
+export async function ixKaminoWithdraw(connection: Connection, owner: PublicKey, plan: KaminoWithdrawalPlan, minUsdcOut: bigint) {
   const [vault] = deriveVaultPda(owner);
   const [executorRegistry] = deriveExecutorRegistryPda();
   if (plan.safe !== vault.toBase58() || !plan.withdrawals.length) throw new Error("Kamino plan is not for this Safe");
@@ -417,13 +434,15 @@ export async function ixKaminoWithdraw(connection: Connection, owner: PublicKey,
   const [config] = PublicKey.findProgramAddressSync([Buffer.from("config")], prog.programId);
   const configState = await (prog.account as unknown as Record<string, { fetch(a: PublicKey): Promise<{ treasury: PublicKey }> }>)["config"].fetch(config);
   const treasuryUsdc = getAssociatedTokenAddressSync(USDC_MINT, configState.treasury, true);
+  const totalShares = plan.withdrawals.reduce((sum, leg) => sum + BigInt(leg.shares), BigInt(0));
   const withdrawals = await Promise.all(plan.withdrawals.map(async (leg) => {
     const shares = BigInt(leg.shares);
     if (shares <= BigInt(0) || shares > (BigInt(1) << BigInt(64)) - BigInt(1) ||
       (leg.discriminator !== KVAULT_WITHDRAW_FROM_RESERVE && leg.discriminator !== "1383709baadc2239")) {
       throw new Error("Invalid Kamino withdrawal leg");
     }
-    return prog.methods.kaminoWithdraw(new BN(shares.toString()), leg.discriminator === KVAULT_WITHDRAW_FROM_RESERVE)
+    const legMin = totalShares > BigInt(0) ? minUsdcOut * shares / totalShares : BigInt(0);
+    return prog.methods.kaminoWithdraw(new BN(shares.toString()), leg.discriminator === KVAULT_WITHDRAW_FROM_RESERVE, new BN(legMin.toString()))
       .accountsPartial({ authority: owner, vault, executorRegistry, config, treasuryUsdcAta: treasuryUsdc, tokenProgram: TOKEN_PROGRAM_ID })
       .remainingAccounts(kaminoRemaining(leg))
       .instruction();

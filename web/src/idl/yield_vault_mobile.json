@@ -1450,6 +1450,24 @@
               }
             ]
           }
+        },
+        {
+          "name": "config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
         }
       ],
       "args": [
@@ -1574,6 +1592,10 @@
         {
           "name": "from_reserve",
           "type": "bool"
+        },
+        {
+          "name": "min_usdc_out",
+          "type": "u64"
         }
       ]
     },

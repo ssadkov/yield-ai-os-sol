@@ -16,7 +16,18 @@ mod exponent_accounts;
 pub use exponent::*;
 
 /// Owner CPI allowlist size. 16 keeps Safe rent low (the list is reserved in full at creation).
+/// One slot stays unused so the fee lock at the end of the account is never overwritten.
 const MAX_ALLOWED_PROGRAMS: usize = 16;
+const MAX_PROGRAMS_WITH_FEE_LOCK: usize = 15;
+/// Fixed tail of every 677-byte Vault. Borsh for 15 programs ends at byte 645.
+const VAULT_ACCOUNT_LEN: usize = 677;
+const FEE_LOCK_OFFSET: usize = 661;
+const FEE_LOCK_MAGIC: u32 = 0x5949_4546;
+/// Open Kamino basis at this upgrade. BuUf deposited 1 USDC on 2026-10-08, while the
+/// config fee was 500 bps. Every other open basis was deposited after the 2026-11-12
+/// SetConfig that raised the fee to 2000.
+const LEGACY_FEE_BPS: u16 = 2_000;
+const LEGACY_500_VAULT: Pubkey = pubkey!("BuUfTrud6jrK1CHSreiBE2Cjh6KsQVCe5r5YpLcNMnai");
 /// Admin-managed executor keys. The separate PDA avoids changing the deployed Config account size.
 const MAX_EXECUTORS: usize = 16;
 /// Allocation routes, indexed into `Vault::allocation_bps`. Unused indices are reserved for future protocols.
@@ -31,17 +42,100 @@ const DEFAULT_EXECUTOR_LIMIT_USDC: u64 = 1_000_000_000; // 1,000 USDC (six decim
 /// Hard cap on the protocol performance fee, whatever the admin configures.
 pub const MAX_PERFORMANCE_FEE_BPS: u16 = 2_000;
 
-/// Split a route exit into the principal it returns and the protocol fee on the gain.
-/// `principal` is the owner's tracked cost basis for the route, `shares_out` of `shares_before`
-/// are redeemed and `received` USDC came back. Losses pay no fee.
-pub fn realize_exit(principal: u64, shares_out: u64, shares_before: u64, received: u64, fee_bps: u16) -> (u64, u64) {
+/// Fee rate locked for Kamino principal. `locked_principal` of the route basis pays `locked_bps`.
+/// The rest pays `open_bps`. A later `set_config` changes only principal deposited after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeeLock {
+    pub locked_principal: u64,
+    pub locked_bps: u16,
+    pub open_bps: u16,
+}
+
+/// Round a performance fee up. `fee <= gain`. A zero gain pays nothing.
+pub fn fee_on_gain(gain: u64, fee_bps: u16) -> Result<u64> {
+    if gain == 0 || fee_bps == 0 {
+        return Ok(0);
+    }
+    let numerator = u128::from(gain)
+        .checked_mul(u128::from(fee_bps))
+        .and_then(|value| value.checked_add(u128::from(BPS_DENOMINATOR) - 1))
+        .ok_or(ErrorCode::FeeTooHigh)?;
+    let fee = u64::try_from(numerator / u128::from(BPS_DENOMINATOR)).map_err(|_| error!(ErrorCode::FeeTooHigh))?;
+    require!(fee <= gain, ErrorCode::FeeTooHigh);
+    Ok(fee)
+}
+
+/// Freeze principal already on the books when the config fee changes, then open a new tranche.
+pub fn note_deposit(mut lock: FeeLock, principal_before: u64, config_bps: u16) -> Result<FeeLock> {
+    require!(config_bps <= MAX_PERFORMANCE_FEE_BPS, ErrorCode::FeeTooHigh);
+    if lock.open_bps == config_bps {
+        return Ok(lock);
+    }
+    let open_principal = principal_before.checked_sub(lock.locked_principal).ok_or(ErrorCode::PrincipalUnderflow)?;
+    if lock.locked_principal == 0 {
+        lock.locked_principal = principal_before;
+        lock.locked_bps = lock.open_bps;
+    } else if open_principal > 0 {
+        lock.locked_bps = blend_bps(lock.locked_principal, lock.locked_bps, open_principal, lock.open_bps)?;
+        lock.locked_principal = principal_before;
+    }
+    lock.open_bps = config_bps;
+    Ok(lock)
+}
+
+fn blend_bps(p0: u64, bps0: u16, p1: u64, bps1: u16) -> Result<u16> {
+    let total = p0.checked_add(p1).ok_or(ErrorCode::FeeTooHigh)?;
+    if total == 0 {
+        return Ok(bps1);
+    }
+    let numerator = u128::from(p0) * u128::from(bps0) + u128::from(p1) * u128::from(bps1);
+    let bps = (numerator + u128::from(total) - 1) / u128::from(total);
+    let bps = u16::try_from(bps).map_err(|_| error!(ErrorCode::FeeTooHigh))?;
+    require!(bps <= MAX_PERFORMANCE_FEE_BPS, ErrorCode::FeeTooHigh);
+    Ok(bps)
+}
+
+/// Split an exit across the two fee tranches. The fee never exceeds the net gain.
+pub fn exit_fee(
+    principal: u64, shares_out: u64, shares_before: u64, received: u64, mut lock: FeeLock,
+) -> Result<(u64, u64, FeeLock)> {
     let principal_out = if shares_before == 0 || shares_out >= shares_before {
         principal
     } else {
-        (u128::from(principal) * u128::from(shares_out) / u128::from(shares_before)) as u64
+        u64::try_from(u128::from(principal) * u128::from(shares_out) / u128::from(shares_before))
+            .map_err(|_| error!(ErrorCode::FeeTooHigh))?
     };
-    let gain = received.saturating_sub(principal_out);
-    let fee = (u128::from(gain) * u128::from(fee_bps) / u128::from(BPS_DENOMINATOR)) as u64;
+    let locked_principal = lock.locked_principal.min(principal);
+    let (locked_out, open_out) = if principal_out == principal {
+        (locked_principal, principal - locked_principal)
+    } else if principal == 0 {
+        (0, 0)
+    } else {
+        let locked_out = u64::try_from(u128::from(locked_principal) * u128::from(principal_out) / u128::from(principal))
+            .map_err(|_| error!(ErrorCode::FeeTooHigh))?;
+        (locked_out, principal_out.checked_sub(locked_out).ok_or(ErrorCode::PrincipalUnderflow)?)
+    };
+    let received_locked = if principal_out == 0 {
+        0
+    } else {
+        u64::try_from(u128::from(received) * u128::from(locked_out) / u128::from(principal_out))
+            .map_err(|_| error!(ErrorCode::FeeTooHigh))?
+    };
+    let received_open = received.checked_sub(received_locked).ok_or(ErrorCode::PrincipalUnderflow)?;
+    let fee = fee_on_gain(received_locked.saturating_sub(locked_out), lock.locked_bps)?
+        .checked_add(fee_on_gain(received_open.saturating_sub(open_out), lock.open_bps)?)
+        .ok_or(ErrorCode::FeeTooHigh)?;
+    let total_gain = received.saturating_sub(principal_out);
+    let fee = fee.min(total_gain);
+    lock.locked_principal = locked_principal.checked_sub(locked_out).ok_or(ErrorCode::PrincipalUnderflow)?;
+    Ok((principal_out, fee, lock))
+}
+
+/// Single-rate exit. Losses pay no fee. The fee rounds up and never exceeds the gain.
+pub fn realize_exit(principal: u64, shares_out: u64, shares_before: u64, received: u64, fee_bps: u16) -> (u64, u64) {
+    let lock = FeeLock { locked_principal: principal, locked_bps: fee_bps, open_bps: fee_bps };
+    let (principal_out, fee, _) = exit_fee(principal, shares_out, shares_before, received, lock)
+        .expect("single-rate exit stays inside u64");
     (principal_out, fee)
 }
 
@@ -203,7 +297,7 @@ fn initialize_vault_state(
     allocation_bps: [u16; MAX_ROUTES], allowed_programs: Vec<Pubkey>,
     registry: &Account<ExecutorRegistry>,
 ) -> Result<()> {
-    require!(allowed_programs.len() <= MAX_ALLOWED_PROGRAMS, ErrorCode::TooManyPrograms);
+    require!(allowed_programs.len() <= MAX_PROGRAMS_WITH_FEE_LOCK, ErrorCode::TooManyPrograms);
     validate_allocation(&allocation_bps)?;
     require!(agent != Pubkey::default(), ErrorCode::InvalidExecutor);
     require!(registry.approved.contains(&agent), ErrorCode::ExecutorNotApproved);
@@ -229,6 +323,61 @@ fn initialize_default_executor_limits(limits: &mut Account<ExecutorLimits>, vaul
 
 /// The account must be an SPL Token / Token-2022 account whose authority is the Safe PDA.
 /// Returns its balance. This is what keeps agent actions inside the Safe.
+fn legacy_fee_bps(vault: &Pubkey) -> u16 {
+    if *vault == LEGACY_500_VAULT { 500 } else { LEGACY_FEE_BPS }
+}
+
+fn cpi_program_denied(program: &Pubkey) -> bool {
+    use anchor_lang::solana_program::system_program;
+    /// Classic and deprecated BPF loaders. Solana 2.x no longer re-exports these modules.
+    const BPF_LOADER: Pubkey = pubkey!("BPFLoader2111111111111111111111111111111111");
+    const BPF_LOADER_DEPRECATED: Pubkey = pubkey!("BPFLoader1111111111111111111111111111111111");
+    *program == token::ID
+        || *program == anchor_spl::token_2022::ID
+        || *program == system_program::ID
+        || *program == anchor_spl::associated_token::ID
+        || *program == BPF_LOADER
+        || *program == BPF_LOADER_DEPRECATED
+        || *program == bpf_loader_upgradeable::ID
+        || *program == crate::ID
+        || *program == KAMINO_KVAULT_PROGRAM
+        || *program == exponent::CORE
+        || *program == exponent::CLMM
+        || *program == exponent::GENERIC_SY
+        || *program == exponent::ORCA
+}
+
+fn load_fee_lock(data: &[u8], vault: &Pubkey, principal: u64, config_bps: u16) -> Result<FeeLock> {
+    require!(data.len() == VAULT_ACCOUNT_LEN, ErrorCode::InvalidState);
+    if let Some(lock) = data.get(FEE_LOCK_OFFSET..FEE_LOCK_OFFSET + 16).and_then(|raw| {
+        if u32::from_le_bytes(raw[0..4].try_into().ok()?) != FEE_LOCK_MAGIC {
+            return None;
+        }
+        Some(FeeLock {
+            locked_principal: u64::from_le_bytes(raw[4..12].try_into().ok()?),
+            locked_bps: u16::from_le_bytes(raw[12..14].try_into().ok()?),
+            open_bps: u16::from_le_bytes(raw[14..16].try_into().ok()?),
+        })
+    }) {
+        return Ok(lock);
+    }
+    Ok(FeeLock {
+        locked_principal: principal,
+        locked_bps: if principal == 0 { 0 } else { legacy_fee_bps(vault) },
+        open_bps: config_bps,
+    })
+}
+
+fn store_fee_lock(data: &mut [u8], lock: FeeLock) -> Result<()> {
+    require!(data.len() == VAULT_ACCOUNT_LEN, ErrorCode::InvalidState);
+    let raw = &mut data[FEE_LOCK_OFFSET..FEE_LOCK_OFFSET + 16];
+    raw[0..4].copy_from_slice(&FEE_LOCK_MAGIC.to_le_bytes());
+    raw[4..12].copy_from_slice(&lock.locked_principal.to_le_bytes());
+    raw[12..14].copy_from_slice(&lock.locked_bps.to_le_bytes());
+    raw[14..16].copy_from_slice(&lock.open_bps.to_le_bytes());
+    Ok(())
+}
+
 fn safe_token_balance(info: &AccountInfo, safe: &Pubkey) -> Result<u64> {
     require!(
         *info.owner == anchor_spl::token::ID || *info.owner == anchor_spl::token_2022::ID,
@@ -239,6 +388,23 @@ fn safe_token_balance(info: &AccountInfo, safe: &Pubkey) -> Result<u64> {
         .map_err(|_| error!(ErrorCode::NotSafeTokenAccount))?;
     require_keys_eq!(account.owner, *safe, ErrorCode::NotSafeTokenAccount);
     Ok(account.amount)
+}
+
+/// Balance of a canonical token account. An account that was never created counts as zero.
+fn passed_token_amount(info: &AccountInfo, safe: &Pubkey) -> Result<u64> {
+    if info.data_is_empty() {
+        return Ok(0);
+    }
+    safe_token_balance(info, safe)
+}
+
+/// `tracked_pt` on the canonical Exponent position. A missing account counts as zero.
+fn passed_tracked_pt<'a>(info: &'a AccountInfo<'a>) -> Result<u64> {
+    if info.data_is_empty() {
+        return Ok(0);
+    }
+    require_keys_eq!(*info.owner, crate::ID, ErrorCode::SafeNotEmpty);
+    Ok(Account::<ExponentPosition>::try_from(info)?.tracked_pt)
 }
 
 /// Checks shared by every kVault call, then invokes it with the Safe PDA as signer.
@@ -314,6 +480,9 @@ pub mod yield_vault {
     }
     pub fn recover_exponent(ctx: Context<RecoverExponent>, amount: u64) -> Result<()> {
         exponent::recover(ctx, amount)
+    }
+    pub fn close_exponent_position(ctx: Context<CloseExponentPosition>) -> Result<()> {
+        exponent::close_position(ctx)
     }
 
     pub fn initialize(
@@ -445,7 +614,7 @@ pub mod yield_vault {
         allowed_programs: Vec<Pubkey>,
     ) -> Result<()> {
         require!(
-            allowed_programs.len() <= MAX_ALLOWED_PROGRAMS,
+            allowed_programs.len() <= MAX_PROGRAMS_WITH_FEE_LOCK,
             ErrorCode::TooManyPrograms
         );
         let vault = &mut ctx.accounts.vault;
@@ -573,6 +742,7 @@ pub mod yield_vault {
         let rem = ctx.remaining_accounts;
         require!(!rem.is_empty(), ErrorCode::MissingCpiProgram);
         let program_id = rem[0].key();
+        require!(!cpi_program_denied(&program_id), ErrorCode::CpiProgramBlocked);
         require!(
             vault.allowed_programs.iter().any(|p| *p == program_id),
             ErrorCode::ProgramNotWhitelisted
@@ -617,6 +787,7 @@ pub mod yield_vault {
         let rem = ctx.remaining_accounts;
         require!(!rem.is_empty(), ErrorCode::MissingCpiProgram);
         let program_id = rem[0].key();
+        require!(!cpi_program_denied(&program_id), ErrorCode::CpiProgramBlocked);
         require!(
             vault.allowed_programs.iter().any(|p| *p == program_id),
             ErrorCode::ProgramNotWhitelisted
@@ -683,8 +854,21 @@ pub mod yield_vault {
         // Cost basis = what actually left the Safe, not the requested amount.
         let idle_after = safe_token_balance(&rem[1 + KV_DEPOSIT_USER_TOKEN_ATA], &ctx.accounts.vault.key())?;
         let deposited = idle.saturating_sub(idle_after);
-        let principal_after = ctx.accounts.vault.route_principal[ROUTE_KAMINO_USDC]
-            .checked_add(deposited).ok_or(ErrorCode::ExecutorPositionLimit)?;
+        require!(deposited > 0, ErrorCode::ZeroAmount);
+        let principal_before = ctx.accounts.vault.route_principal[ROUTE_KAMINO_USDC];
+        let config_bps = ctx.accounts.config.performance_fee_bps;
+        let vault_key = ctx.accounts.vault.key();
+        let lock = {
+            let info = ctx.accounts.vault.to_account_info();
+            let data = info.try_borrow_data()?;
+            note_deposit(load_fee_lock(&data, &vault_key, principal_before, config_bps)?, principal_before, config_bps)?
+        };
+        {
+            let info = ctx.accounts.vault.to_account_info();
+            let mut data = info.try_borrow_mut_data()?;
+            store_fee_lock(&mut data, lock)?;
+        }
+        let principal_after = principal_before.checked_add(deposited).ok_or(ErrorCode::ExecutorPositionLimit)?;
         if ctx.accounts.authority.key() != ctx.accounts.vault.owner {
             require!(principal_within_target(&ctx.accounts.vault, ROUTE_KAMINO_USDC,
                 principal_after, idle_after), ErrorCode::AllocationExceeded);
@@ -709,6 +893,7 @@ pub mod yield_vault {
         ctx: Context<'_, '_, '_, 'info, KaminoWithdraw<'info>>,
         shares: u64,
         from_reserve: bool,
+        min_usdc_out: u64,
     ) -> Result<()> {
         require!(shares > 0, ErrorCode::ZeroAmount);
         let vault_key = ctx.accounts.vault.key();
@@ -742,9 +927,23 @@ pub mod yield_vault {
         let burned = shares_before.checked_sub(shares_after).ok_or(ErrorCode::InsufficientShares)?;
         require!(burned > 0 && (shares == u64::MAX || burned == shares), ErrorCode::InsufficientShares);
         let received = safe_token_balance(safe_usdc, &vault_key)?.saturating_sub(usdc_before);
+        if ctx.accounts.authority.key() != ctx.accounts.vault.owner {
+            require!(min_usdc_out > 0, ErrorCode::MinUsdcOutNotMet);
+        }
+        require!(received >= min_usdc_out, ErrorCode::MinUsdcOutNotMet);
         let principal = ctx.accounts.vault.route_principal[ROUTE_KAMINO_USDC];
-        let (principal_out, fee) = realize_exit(principal, burned, shares_before, received,
-            ctx.accounts.config.performance_fee_bps);
+        let config_bps = ctx.accounts.config.performance_fee_bps;
+        let lock = {
+            let info = ctx.accounts.vault.to_account_info();
+            let data = info.try_borrow_data()?;
+            load_fee_lock(&data, &vault_key, principal, config_bps)?
+        };
+        let (principal_out, fee, lock) = exit_fee(principal, burned, shares_before, received, lock)?;
+        {
+            let info = ctx.accounts.vault.to_account_info();
+            let mut data = info.try_borrow_mut_data()?;
+            store_fee_lock(&mut data, lock)?;
+        }
 
         charge_executor_volume(&ctx.accounts.vault, &ctx.accounts.authority.key(),
             policy.as_mut().map(|(_, limits)| limits), received, None, Clock::get()?.unix_timestamp)?;
@@ -778,7 +977,8 @@ pub mod yield_vault {
             )?;
         }
         let vault = &mut ctx.accounts.vault;
-        vault.route_principal[ROUTE_KAMINO_USDC] = principal.saturating_sub(principal_out);
+        vault.route_principal[ROUTE_KAMINO_USDC] = principal.checked_sub(principal_out)
+            .ok_or(ErrorCode::PrincipalUnderflow)?;
         vault.last_rebalance_ts = Clock::get()?.unix_timestamp;
         emit!(RouteExit { vault: vault_key, route: ROUTE_KAMINO_USDC as u8, received, principal_out, fee });
         Ok(())
@@ -815,64 +1015,39 @@ pub mod yield_vault {
         Ok(())
     }
 
-    /// Return SOL that the caller temporarily funded into the vault PDA for protocol setup rent.
-    /// Unlike `withdraw_excess_lamports` (owner-only, drains all excess), this variant lets
-    /// either the agent or the owner refund a capped amount while keeping a safety reserve.
-    /// The frontend encodes this with a distinct Anchor discriminator.
-    pub fn refund_excess_lamports(
-        ctx: Context<RefundExcessLamports>,
-        max_amount: u64,
-        reserve_lamports: u64,
-    ) -> Result<()> {
-        let vault = &ctx.accounts.vault;
-        require!(
-            ctx.accounts.authority.key() == vault.agent
-                || ctx.accounts.authority.key() == vault.owner,
-            ErrorCode::Unauthorized
-        );
-
-        let vault_info = ctx.accounts.vault.to_account_info();
-        let authority_info = ctx.accounts.authority.to_account_info();
-        let current_vault_lamports = vault_info.lamports();
-        let current_authority_lamports = authority_info.lamports();
-        let min_vault_lamports = Rent::get()?
-            .minimum_balance(vault_info.data_len())
-            .saturating_add(reserve_lamports);
-        let refundable = current_vault_lamports.saturating_sub(min_vault_lamports);
-        let amount = refundable.min(max_amount);
-
-        if amount == 0 {
-            return Ok(());
-        }
-
-        **vault_info.try_borrow_mut_lamports()? = current_vault_lamports
-            .checked_sub(amount)
-            .ok_or(ErrorCode::LamportsUnderflow)?;
-        **authority_info.try_borrow_mut_lamports()? = current_authority_lamports
-            .checked_add(amount)
-            .ok_or(ErrorCode::LamportsOverflow)?;
-
-        Ok(())
-    }
-
     /// Owner-only: close the Safe account and return all its lamports to the owner.
-    /// Token accounts cannot be enumerated on-chain; the client must close or empty them first.
-    /// Anything left behind stays recoverable: the PDA is derived from the owner, and
-    /// `initialize` accepts an existing USDC ATA, so re-initializing restores control.
+    /// The client must pass the canonical Kamino shares ATA and the Exponent position PDA,
+    /// even when those accounts are empty. A nonempty shares balance or `tracked_pt > 0`
+    /// refuses the close, so a later `initialize` cannot zero `route_principal` under an
+    /// open position. An executor-limits account, when passed, is closed to the owner too.
     pub fn close_safe<'info>(ctx: Context<'_, '_, 'info, 'info, CloseSafe<'info>>) -> Result<()> {
-        // Legacy clients pass only owner + vault. Current clients append the
-        // policy PDA so its refundable rent is returned in the same transaction.
-        if let Some(policy_info) = ctx.remaining_accounts.first() {
-            require!(ctx.remaining_accounts.len() == 1, ErrorCode::InvalidExecutorLimits);
-            let vault_key = ctx.accounts.vault.key();
-            let (expected, _) = Pubkey::find_program_address(
-                &[b"executor_limits", vault_key.as_ref()], &crate::ID);
-            require_keys_eq!(policy_info.key(), expected, ErrorCode::InvalidExecutorLimits);
-            require!(policy_info.is_writable, ErrorCode::InvalidExecutorLimits);
-            let policy = Account::<ExecutorLimits>::try_from(policy_info)?;
-            require_keys_eq!(policy.vault, vault_key, ErrorCode::InvalidExecutorLimits);
-            policy.close(ctx.accounts.owner.to_account_info())?;
+        let vault_key = ctx.accounts.vault.key();
+        let shares_ata = kamino_shares_ata(&vault_key);
+        let (position, _) = Pubkey::find_program_address(
+            &[b"exponent_position", vault_key.as_ref(), exponent::CORE_VAULT.as_ref()],
+            &crate::ID,
+        );
+        let (policy_pda, _) = Pubkey::find_program_address(
+            &[b"executor_limits", vault_key.as_ref()], &crate::ID);
+        let mut saw_shares = false;
+        let mut saw_position = false;
+        for info in ctx.remaining_accounts {
+            if info.key() == shares_ata {
+                require!(passed_token_amount(info, &vault_key)? == 0, ErrorCode::SafeNotEmpty);
+                saw_shares = true;
+            } else if info.key() == position {
+                require!(passed_tracked_pt(info)? == 0, ErrorCode::SafeNotEmpty);
+                saw_position = true;
+            } else if info.key() == policy_pda {
+                require!(info.is_writable, ErrorCode::InvalidExecutorLimits);
+                let policy = Account::<ExecutorLimits>::try_from(info)?;
+                require_keys_eq!(policy.vault, vault_key, ErrorCode::InvalidExecutorLimits);
+                policy.close(ctx.accounts.owner.to_account_info())?;
+            } else {
+                return err!(ErrorCode::InvalidExecutorLimits);
+            }
         }
+        require!(saw_shares && saw_position, ErrorCode::SafeNotEmpty);
         Ok(())
     }
 }
@@ -1202,6 +1377,9 @@ pub struct KaminoAction<'info> {
     pub vault: Account<'info, Vault>,
     #[account(seeds = [b"executor_registry"], bump = executor_registry.bump)]
     pub executor_registry: Account<'info, ExecutorRegistry>,
+    /// Current performance fee. A deposit locks this rate for the USDC added in this call.
+    #[account(seeds = [b"config"], bump = config.bump)]
+    pub config: Account<'info, Config>,
 }
 
 #[derive(Accounts)]
@@ -1347,18 +1525,6 @@ pub struct CloseSafe<'info> {
     pub vault: Account<'info, Vault>,
 }
 
-#[derive(Accounts)]
-pub struct RefundExcessLamports<'info> {
-    #[account(mut)]
-    pub authority: Signer<'info>,
-    #[account(
-        mut,
-        seeds = [b"vault", vault.owner.as_ref()],
-        bump = vault.bump,
-    )]
-    pub vault: Account<'info, Vault>,
-}
-
 #[error_code]
 pub enum ErrorCode {
     #[msg("Unauthorized")]
@@ -1419,6 +1585,16 @@ pub enum ErrorCode {
     LamportsUnderflow,
     #[msg("Lamports overflow")]
     LamportsOverflow,
+    #[msg("Principal underflow")]
+    PrincipalUnderflow,
+    #[msg("Kamino returned less USDC than min_usdc_out")]
+    MinUsdcOutNotMet,
+    #[msg("Generic CPI cannot target Token, System, loaders, or a route program")]
+    CpiProgramBlocked,
+    #[msg("Safe still has Kamino shares or Exponent PT")]
+    SafeNotEmpty,
+    #[msg("Vault account has an unexpected size")]
+    InvalidState,
 }
 
 #[cfg(test)]
@@ -1451,6 +1627,32 @@ mod tests {
     #[test]
     fn zero_fee_config() {
         assert_eq!(realize_exit(1, 1, 1, 2, 0), (1, 0));
+    }
+
+    #[test]
+    fn one_raw_gain_rounds_the_fee_up_and_stays_within_the_gain() {
+        assert_eq!(realize_exit(0, 1, 1, 1, 500), (0, 1));
+        assert_eq!(fee_on_gain(1, 2_000).unwrap(), 1);
+    }
+
+    #[test]
+    fn principal_opened_at_500_bps_is_not_repriced_to_2000() {
+        let lock = FeeLock { locked_principal: 1_000_000, locked_bps: 500, open_bps: 2_000 };
+        let (principal_out, fee, after) = exit_fee(1_000_000, 943_619, 943_619, 1_009_294, lock).unwrap();
+        assert_eq!(principal_out, 1_000_000);
+        assert_eq!(fee, 465);
+        assert_eq!(after.locked_principal, 0);
+        let repriced = note_deposit(lock, 1_000_000, 2_000).unwrap();
+        assert_eq!(repriced.locked_bps, 500);
+        assert_eq!(repriced.open_bps, 2_000);
+    }
+
+    #[test]
+    fn vault_size_keeps_the_fee_lock_outside_borsh() {
+        assert_eq!(8 + Vault::INIT_SPACE, VAULT_ACCOUNT_LEN);
+        let borsh_end = 8 + 1 + 32 + 32 + 16 + 8 + 4 + MAX_PROGRAMS_WITH_FEE_LOCK * 32 + 8 * 8;
+        assert!(borsh_end <= FEE_LOCK_OFFSET);
+        assert_eq!(FEE_LOCK_OFFSET + 16, VAULT_ACCOUNT_LEN);
     }
 
     fn test_limits() -> ExecutorLimits {

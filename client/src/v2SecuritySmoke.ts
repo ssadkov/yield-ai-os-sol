@@ -23,6 +23,24 @@ import {
 } from "@solana/spl-token";
 import { Connection, Keypair, PublicKey, SystemProgram, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
 
+const KAMINO_SHARES_MINT = new PublicKey("B9t9wg8r39Lxm2D9Gmqn2rJ5pVQQwjtGBfSsHAXSEnVe");
+const EXPONENT_CORE = new PublicKey("7f1PgxY3kGsPqLAKpwcduZkcBEhpjMz7U1iJ4pcCCzDy");
+
+/** Canonical Kamino shares ATA and Exponent position, even when those accounts do not exist yet. */
+function emptyPositionAccounts(programId: PublicKey, vaultKey: PublicKey, policy?: PublicKey) {
+  const shares = getAssociatedTokenAddressSync(KAMINO_SHARES_MINT, vaultKey, true);
+  const [position] = PublicKey.findProgramAddressSync(
+    [Buffer.from("exponent_position"), vaultKey.toBuffer(), EXPONENT_CORE.toBuffer()],
+    programId,
+  );
+  const accounts = [
+    { pubkey: shares, isSigner: false, isWritable: false },
+    { pubkey: position, isSigner: false, isWritable: false },
+  ];
+  if (policy) accounts.push({ pubkey: policy, isSigner: false, isWritable: true });
+  return accounts;
+}
+
 const here = dirname(fileURLToPath(import.meta.url));
 const DEVNET_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 const V2_DEVNET_PROGRAM_ID = "8xa1D9Tydju5HqnRPVSJwNbjJGAdY55WKjbf9ijpz3D5";
@@ -185,11 +203,11 @@ async function run() {
   await setLimits(owner, 500_000_000, 1_000_000_000, 1_000_000_000, false);
   await expectFailure("paused executor cannot enter Kamino", () =>
     (program.methods as any).kaminoDeposit(new BN(1))
-      .accounts({ authority: agent.publicKey, vault, executorRegistry })
+      .accounts({ authority: agent.publicKey, vault, executorRegistry, config })
       .remainingAccounts([{ pubkey: executorLimits, isSigner: false, isWritable: true }])
       .signers([agent]).rpc(), /ExecutorPaused/);
   await expectFailure("paused executor cannot exit Kamino", () =>
-    (program.methods as any).kaminoWithdraw(new BN(1), false)
+    (program.methods as any).kaminoWithdraw(new BN(1), false, new BN(1))
       .accounts({ authority: agent.publicKey, vault, executorRegistry, config,
         treasuryUsdcAta: ownerAta, tokenProgram: TOKEN_PROGRAM_ID })
       .remainingAccounts([{ pubkey: executorLimits, isSigner: false, isWritable: true }])
@@ -209,17 +227,17 @@ async function run() {
   await expectFailure("non-owner set_allocation", () => (program.methods as any).setAllocation(ZERO_ALLOCATION)
     .accounts({ owner: attacker.publicKey, vault }).signers([attacker]).rpc(), /ConstraintSeeds|ConstraintHasOne|AccountNotInitialized/);
 
-  // Allowlist is capped at 16 programs (keeps Safe rent low); TOKEN_PROGRAM_ID stays first for the CPI tests below.
-  const sixteen = [TOKEN_PROGRAM_ID, KAMINO_KVAULT_PROGRAM, ...Array.from({ length: 14 }, () => Keypair.generate().publicKey)];
+  // Allowlist stops at 15 so the fee-lock tail stays outside Borsh. TOKEN_PROGRAM_ID stays first for the CPI tests below.
+  const fifteen = [TOKEN_PROGRAM_ID, KAMINO_KVAULT_PROGRAM, ...Array.from({ length: 13 }, () => Keypair.generate().publicKey)];
   const setAllowed = (programs: PublicKey[]) => (program.methods as any).setAllowedPrograms(programs)
     .accounts({ owner: owner.publicKey, vault, systemProgram: SystemProgram.programId }).signers([owner]).rpc();
-  await expectFailure("allowlist of 17 programs", () => setAllowed([...sixteen, Keypair.generate().publicKey]), /TooManyPrograms/);
-  await setAllowed(sixteen);
-  assert.equal((await (program.account as any).vault.fetch(vault)).allowedPrograms.length, 16);
+  await expectFailure("allowlist of 16 programs", () => setAllowed([...fifteen, Keypair.generate().publicKey]), /TooManyPrograms/);
+  await setAllowed(fifteen);
+  assert.equal((await (program.account as any).vault.fetch(vault)).allowedPrograms.length, 15);
   await expectFailure("generic CPI into Kamino kVault", () => program.methods.executeProtocolCpi(Buffer.from([0]))
     .accounts({ authority: owner.publicKey, vault })
     .remainingAccounts([{ pubkey: KAMINO_KVAULT_PROGRAM, isSigner: false, isWritable: false }])
-    .signers([owner]).rpc(), /UseDedicatedInstruction/);
+    .signers([owner]).rpc(), /CpiProgramBlocked/);
 
   const transfer = createTransferInstruction(vaultAta, attackerAta, vault, 1_000_000);
   const remaining = [
@@ -250,23 +268,23 @@ async function run() {
     await (program.methods as any).setExecutorRegistry(agent.publicKey, [agent.publicKey])
       .accounts({ admin: admin.publicKey, config, executorRegistry }).signers([admin]).rpc();
     await expectFailure("revoked executor cannot act", () => (program.methods as any).kaminoDeposit(new BN(1))
-      .accounts({ authority: replacementAgent.publicKey, vault, executorRegistry }).signers([replacementAgent]).rpc(), /ExecutorNotApproved/);
+      .accounts({ authority: replacementAgent.publicKey, vault, executorRegistry, config }).signers([replacementAgent]).rpc(), /ExecutorNotApproved/);
     await expectFailure("owner remains able to act after executor revocation", () => (program.methods as any).kaminoDeposit(new BN(1))
-      .accounts({ authority: owner.publicKey, vault, executorRegistry }).signers([owner]).rpc(), /InvalidKaminoAccounts/);
+      .accounts({ authority: owner.publicKey, vault, executorRegistry, config }).signers([owner]).rpc(), /InvalidKaminoAccounts/);
     await expectFailure("revoked executor cannot be reassigned", () => (program.methods as any).setAgent(replacementAgent.publicKey)
       .accounts({ owner: owner.publicKey, vault, executorRegistry }).signers([owner]).rpc(), /ExecutorNotApproved/);
   }
 
   const ownerRecovery = createTransferInstruction(vaultAta, ownerAta, vault, 200_000);
-  await program.methods.executeProtocolCpi(Buffer.from(ownerRecovery.data))
+  await expectFailure("owner generic CPI into Token", () => program.methods.executeProtocolCpi(Buffer.from(ownerRecovery.data))
     .accounts({ authority: owner.publicKey, vault })
     .remainingAccounts([
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
       ...ownerRecovery.keys.map((key) => ({ ...key, isSigner: false })),
     ])
-    .signers([owner]).rpc();
-  assert.equal((await getAccount(connection, vaultAta)).amount, 800_000n);
-  assert.equal((await getAccount(connection, ownerAta)).amount, 200_000n);
+    .signers([owner]).rpc(), /CpiProgramBlocked/);
+  assert.equal((await getAccount(connection, vaultAta)).amount, 1_000_000n);
+  assert.equal((await getAccount(connection, ownerAta)).amount, 0n);
 
   // --- Account lifecycle: close_empty_token_account, close_safe + re-initialize, withdraw_excess_lamports.
   const methods = program.methods as any;
@@ -275,7 +293,7 @@ async function run() {
     .signers([signer]).rpc();
   const closeSafe = (signer: Keypair) => methods.closeSafe()
     .accounts({ owner: signer.publicKey, vault })
-    .remainingAccounts([{ pubkey: executorLimits, isSigner: false, isWritable: true }])
+    .remainingAccounts(emptyPositionAccounts(program.programId, vault, executorLimits))
     .signers([signer]).rpc();
   const withdrawExcess = (signer: Keypair) => methods.withdrawExcessLamports()
     .accounts({ owner: signer.publicKey, vault }).signers([signer]).rpc();
@@ -284,7 +302,7 @@ async function run() {
   await expectFailure("close non-empty token account", () => closeAta(owner), /TokenAccountNotEmpty/);
   await expectFailure("non-owner close_safe", () => closeSafe(attacker), notOwner);
 
-  // Close the Safe while its ATA still holds 800_000: the tokens must stay recoverable.
+  // Close the Safe while its ATA still holds 1_000_000: the tokens must stay recoverable.
   await closeSafe(owner);
   assert.equal(await connection.getAccountInfo(vault), null, "Safe account still exists after close_safe");
   assert.equal(await connection.getAccountInfo(executorLimits), null, "Executor limits rent was not returned on close_safe");
@@ -295,7 +313,7 @@ async function run() {
       systemProgram: SystemProgram.programId })
     .signers([owner]).rpc();
 
-  await program.methods.withdraw(new BN(800_000))
+  await program.methods.withdraw(new BN(1_000_000))
     .accounts({ owner: owner.publicKey, vault, usdcMint: mint, ownerUsdcAta: ownerAta,
       vaultUsdcAta: vaultAta, tokenProgram: TOKEN_PROGRAM_ID })
     .signers([owner]).rpc();
@@ -342,6 +360,7 @@ async function run() {
       .accounts({ owner: legacyOwner.publicKey, vault: legacyVault, tokenAccount: legacyAta, tokenProgram: TOKEN_PROGRAM_ID })
       .signers([legacyOwner]).rpc();
     await methods.closeSafe().accounts({ owner: legacyOwner.publicKey, vault: legacyVault })
+      .remainingAccounts(emptyPositionAccounts(program.programId, legacyVault))
       .signers([legacyOwner]).rpc();
     assert.equal(await connection.getAccountInfo(legacyVault), null);
     assert((await connection.getAccountInfo(legacyLimits)) !== null, "old close leaves policy rent until reinitialize");
@@ -354,7 +373,7 @@ async function run() {
       .accounts({ owner: legacyOwner.publicKey, vault: legacyVault, tokenAccount: legacyAta, tokenProgram: TOKEN_PROGRAM_ID })
       .signers([legacyOwner]).rpc();
     await methods.closeSafe().accounts({ owner: legacyOwner.publicKey, vault: legacyVault })
-      .remainingAccounts([{ pubkey: legacyLimits, isSigner: false, isWritable: true }])
+      .remainingAccounts(emptyPositionAccounts(program.programId, legacyVault, legacyLimits))
       .signers([legacyOwner]).rpc();
     assert.equal(await connection.getAccountInfo(legacyLimits), null);
   }
@@ -382,14 +401,15 @@ async function run() {
     .accounts({ owner: sponsored.publicKey, vault: sponsoredVault }).signers([sponsored]).rpc();
   await expectFailure("legacy Safe without policy blocks executor", () =>
     methods.kaminoDeposit(new BN(1))
-      .accounts({ authority: agent.publicKey, vault: sponsoredVault, executorRegistry })
+      .accounts({ authority: agent.publicKey, vault: sponsoredVault, executorRegistry, config })
       .signers([agent]).rpc(), /ExecutorLimitsMissing/);
   await expectFailure("create_safe_for twice", createFor, /already in use|0x0/);
   const sponsoredRent = (await connection.getAccountInfo(sponsoredVault))!.lamports + (await connection.getAccountInfo(sponsoredAta))!.lamports;
   await methods.closeEmptyTokenAccount()
     .accounts({ owner: sponsored.publicKey, vault: sponsoredVault, tokenAccount: sponsoredAta, tokenProgram: TOKEN_PROGRAM_ID })
     .signers([sponsored]).rpc();
-  await methods.closeSafe().accounts({ owner: sponsored.publicKey, vault: sponsoredVault }).signers([sponsored]).rpc();
+  await methods.closeSafe().accounts({ owner: sponsored.publicKey, vault: sponsoredVault })
+    .remainingAccounts(emptyPositionAccounts(program.programId, sponsoredVault)).signers([sponsored]).rpc();
   // All rent of a sponsored Safe goes to its owner, not to the sponsor.
   assert.equal(await connection.getBalance(sponsored.publicKey, "confirmed"), sponsoredRent);
 
@@ -401,7 +421,7 @@ async function run() {
     console.log(`devnet payer balance after ${(await connection.getBalance(payer.publicKey, "confirmed")) / 1e9} SOL`);
   }
   console.log("PASS: executor whitelist, default limits, owner-only changes, pause, missing-policy denial and policy rent recovery; " +
-    "agent CPI drains rejected; owner rotation, CPI recovery, legacy initialize/close_safe, close/re-init recovery, empty-ATA close, excess-lamport withdrawal, final close_safe, owner allocation, sponsored create_safe_for, " +
+    "agent CPI drains rejected; owner rotation, Token CPI blocked, legacy initialize/close_safe, close/re-init recovery, empty-ATA close, excess-lamport withdrawal, final close_safe, owner allocation, sponsored create_safe_for, " +
     "config access control and the Kamino generic-CPI block succeeded");
 }
 

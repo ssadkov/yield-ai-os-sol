@@ -103,7 +103,7 @@ function fromKit(ix: { programAddress: string; data?: Iterable<number>; accounts
   const withdrawalTables = await loadLookupTables(conn, plan.lookupTables);
   const badLeg = { ...plan.withdrawals[0], accounts: plan.withdrawals[0].accounts.map((account, index) =>
     index === 5 ? { ...account, address: getAssociatedTokenAddressSync(USDC_MINT, owner.publicKey).toBase58() } : account) };
-  const badIxs = await ixKaminoWithdraw(conn, owner.publicKey, { ...plan, withdrawals: [badLeg] });
+  const badIxs = await ixKaminoWithdraw(conn, owner.publicKey, { ...plan, withdrawals: [badLeg] }, BigInt(0));
   const badBlockhash = (await conn.getLatestBlockhash()).blockhash;
   const badTx = new VersionedTransaction(new TransactionMessage({ payerKey: owner.publicKey,
     recentBlockhash: badBlockhash, instructions: badIxs }).compileToV0Message(withdrawalTables));
@@ -115,7 +115,7 @@ function fromKit(ix: { programAddress: string; data?: Iterable<number>; accounts
   console.log("  ok full withdraw to non-Safe USDC account rejected");
   for (const [index, leg] of plan.withdrawals.entries()) {
     await send(`Kamino withdraw leg ${index + 1}`, owner,
-      await ixKaminoWithdraw(conn, owner.publicKey, { ...plan, withdrawals: [leg] }), withdrawalTables);
+      await ixKaminoWithdraw(conn, owner.publicKey, { ...plan, withdrawals: [leg] }, BigInt(0)), withdrawalTables);
   }
   safe = await readSafe(conn, owner.publicKey);
   const sharesAfter = safe.tokens.find((t) => t.mint.equals(KAMINO_SHARES_MINT))?.amount ?? BigInt(0);

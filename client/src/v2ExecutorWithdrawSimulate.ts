@@ -56,7 +56,16 @@ export async function buildPilotWithdrawal() {
   const wallet = { publicKey: EXECUTOR, signTransaction: async <T,>(tx: T) => tx,
     signAllTransactions: async <T,>(txs: T[]) => txs };
   const program = new Program(idl, new AnchorProvider(connection, wallet as never, { commitment: "finalized" }));
-  const ix = await program.methods.kaminoWithdraw(new BN(leg.shares), leg.discriminator === WITHDRAW_FROM_RESERVE)
+  const price = await fetch(`https://api.kamino.finance/kvaults/${KVAULT}/metrics`);
+  if (!price.ok) throw new Error(`Kamino metrics HTTP ${price.status}`);
+  const tokensPerShare = Number((await price.json() as { tokensPerShare?: unknown }).tokensPerShare);
+  const quotedShares = BigInt(leg.shares);
+  const pricedShares = quotedShares === (BigInt(1) << BigInt(64)) - BigInt(1) ? BigInt(plan.sourceSharesRaw) : quotedShares;
+  if (!Number.isFinite(tokensPerShare) || tokensPerShare <= 0 || pricedShares <= BigInt(0)) {
+    throw new Error("Kamino price is unavailable");
+  }
+  const minUsdcOut = BigInt(Math.floor(Number(pricedShares) * tokensPerShare)) * BigInt(9_950) / BigInt(10_000);
+  const ix = await program.methods.kaminoWithdraw(new BN(leg.shares), leg.discriminator === WITHDRAW_FROM_RESERVE, new BN(minUsdcOut.toString()))
     .accountsPartial({ authority: EXECUTOR, vault: SAFE, executorRegistry: registry, config,
       treasuryUsdcAta: treasuryAta, tokenProgram: TOKEN_PROGRAM_ID })
     .remainingAccounts([{ pubkey: KAMINO, isSigner: false, isWritable: false },

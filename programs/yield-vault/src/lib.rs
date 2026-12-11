@@ -13,7 +13,9 @@ declare_id!("yie1Jjq6y3rjsiGkgMYnwTveSgpSrSh4n41JHRNyBih");
 
 mod exponent;
 mod exponent_accounts;
+mod markets;
 pub use exponent::*;
+pub use markets::*;
 
 /// Owner CPI allowlist size. 16 keeps Safe rent low (the list is reserved in full at creation).
 /// One slot stays unused so the fee lock at the end of the account is never overwritten.
@@ -341,6 +343,7 @@ fn cpi_program_denied(program: &Pubkey) -> bool {
         || *program == bpf_loader_upgradeable::ID
         || *program == crate::ID
         || *program == KAMINO_KVAULT_PROGRAM
+        || *program == markets::JUPITER_EARN_PROGRAM
         || *program == exponent::CORE
         || *program == exponent::CLMM
         || *program == exponent::GENERIC_SY
@@ -349,6 +352,8 @@ fn cpi_program_denied(program: &Pubkey) -> bool {
 
 fn load_fee_lock(data: &[u8], vault: &Pubkey, principal: u64, config_bps: u16) -> Result<FeeLock> {
     require!(data.len() == VAULT_ACCOUNT_LEN, ErrorCode::InvalidState);
+    // After migrate_kamino_route the Kamino basis lives in its Position; legacy routes refuse.
+    require!(!markets::is_migrated(data), ErrorCode::LegacyRouteMigrated);
     if let Some(lock) = data.get(FEE_LOCK_OFFSET..FEE_LOCK_OFFSET + 16).and_then(|raw| {
         if u32::from_le_bytes(raw[0..4].try_into().ok()?) != FEE_LOCK_MAGIC {
             return None;
@@ -483,6 +488,38 @@ pub mod yield_vault {
     }
     pub fn close_exponent_position(ctx: Context<CloseExponentPosition>) -> Result<()> {
         exponent::close_position(ctx)
+    }
+
+    /// Admin: allowlist a lending market and mark its receipt mint.
+    pub fn register_market(
+        ctx: Context<RegisterMarket>, kind: MarketKind, executor_allowed: bool,
+        tvl_cap: u64, safe_cap: u64, legacy_route: u8,
+    ) -> Result<()> {
+        markets::handle_register_market(ctx, kind, executor_allowed, tvl_cap, safe_cap, legacy_route)
+    }
+    /// Admin: close a market to new deposits (exits keep working) or change its caps.
+    pub fn set_market(
+        ctx: Context<SetMarket>, status: MarketStatus, executor_allowed: bool, tvl_cap: u64, safe_cap: u64,
+    ) -> Result<()> {
+        markets::handle_set_market(ctx, status, executor_allowed, tvl_cap, safe_cap)
+    }
+    /// Owner: the markets the agent may use and the largest share of the Safe in each.
+    pub fn set_executor_markets(ctx: Context<SetExecutorMarkets>, markets: Vec<ExecutorMarket>) -> Result<()> {
+        markets::handle_set_executor_markets(ctx, markets)
+    }
+    /// Owner: move the legacy Kamino route basis and fee lock into its market Position.
+    pub fn migrate_kamino_route(ctx: Context<MigrateKaminoRoute>) -> Result<()> {
+        markets::handle_migrate_kamino_route(ctx)
+    }
+    /// Owner or agent: asset from the Safe into a registered market.
+    pub fn lend_deposit<'info>(ctx: Context<'_, '_, '_, 'info, LendDeposit<'info>>, amount: u64) -> Result<()> {
+        markets::handle_lend_deposit(ctx, amount)
+    }
+    /// Owner or agent: receipts back into the asset; the fee on gains goes to the treasury.
+    pub fn lend_withdraw<'info>(
+        ctx: Context<'_, '_, '_, 'info, LendWithdraw<'info>>, receipt_amount: u64, full: bool, min_out: u64,
+    ) -> Result<()> {
+        markets::handle_lend_withdraw(ctx, receipt_amount, full, min_out)
     }
 
     pub fn initialize(
@@ -680,6 +717,10 @@ pub mod yield_vault {
         require!(!exponent::protected_mint(&ctx.accounts.usdc_mint.key()), exponent::ExponentError::ProtectedAsset);
         require!(amount > 0, ErrorCode::ZeroAmount);
         require_keys_neq!(ctx.accounts.usdc_mint.key(), KAMINO_USDC_KVAULT_SHARES, ErrorCode::UseDedicatedInstruction);
+        // USDC is never a market receipt; any other mint proves it is not one.
+        if ctx.accounts.usdc_mint.key() != exponent::USDC {
+            markets::require_not_receipt(&ctx.accounts.usdc_mint.key(), ctx.remaining_accounts.last())?;
+        }
         let vault = &ctx.accounts.vault;
         let owner_key = ctx.accounts.owner.key();
         let seeds: &[&[u8]] = &[b"vault", owner_key.as_ref(), &[vault.bump]];
@@ -710,6 +751,15 @@ pub mod yield_vault {
         require!(amount > 0, ErrorCode::ZeroAmount);
         require!(!exponent::protected_mint(&ctx.accounts.mint.key()), exponent::ExponentError::ProtectedAsset);
         require_keys_neq!(ctx.accounts.mint.key(), KAMINO_USDC_KVAULT_SHARES, ErrorCode::UseDedicatedInstruction);
+        // A non-USDC mint appends its empty ["receipt", mint] PDA last; the rest go to the transfer.
+        let mint_key = ctx.accounts.mint.key();
+        let forwarded = if mint_key == exponent::USDC {
+            ctx.remaining_accounts
+        } else {
+            let (proof, rest) = ctx.remaining_accounts.split_last().ok_or(ErrorCode::ReceiptProofMissing)?;
+            markets::require_not_receipt(&mint_key, Some(proof))?;
+            rest
+        };
         let vault = &ctx.accounts.vault;
         let owner_key = ctx.accounts.owner.key();
         let seeds: &[&[u8]] = &[b"vault", owner_key.as_ref(), &[vault.bump]];
@@ -725,7 +775,7 @@ pub mod yield_vault {
                 },
                 signer,
             )
-            .with_remaining_accounts(ctx.remaining_accounts.to_vec()),
+            .with_remaining_accounts(forwarded.to_vec()),
             amount,
             ctx.accounts.mint.decimals,
         )?;
@@ -822,9 +872,9 @@ pub mod yield_vault {
         Ok(())
     }
 
-    /// Owner or agent: move `amount` USDC from the Safe into the Kamino USDC kVault.
-    /// Funds can only travel between the Safe's own token accounts and that kVault, and a single
-    /// deposit may not exceed the owner's Kamino target share of the Safe's idle USDC.
+    /// Legacy route, owner only: move `amount` USDC from the Safe into the Kamino USDC kVault.
+    /// Funds can only travel between the Safe's own token accounts and that kVault. An agent
+    /// deposits only through `lend_deposit`, whose principal cap counts every market position.
     pub fn kamino_deposit<'info>(
         ctx: Context<'_, '_, '_, 'info, KaminoAction<'info>>,
         amount: u64,
@@ -832,6 +882,7 @@ pub mod yield_vault {
         require!(amount > 0, ErrorCode::ZeroAmount);
         let vault = &ctx.accounts.vault;
         require_owner_or_agent(vault, &ctx.accounts.authority.key(), &ctx.accounts.executor_registry)?;
+        require_keys_eq!(ctx.accounts.authority.key(), vault.owner, ErrorCode::UseDedicatedInstruction);
         let (rem, mut policy) = if ctx.accounts.authority.key() == vault.owner {
             (ctx.remaining_accounts, None)
         } else {
@@ -1595,6 +1646,34 @@ pub enum ErrorCode {
     SafeNotEmpty,
     #[msg("Vault account has an unexpected size")]
     InvalidState,
+    #[msg("Protocol accounts do not match the market's instruction layout")]
+    InvalidMarketAccounts,
+    #[msg("Protocol accounts do not match the registered market")]
+    MarketMismatch,
+    #[msg("Market is closed to new deposits")]
+    MarketWithdrawOnly,
+    #[msg("Deposit exceeds the market's TVL cap")]
+    MarketCapExceeded,
+    #[msg("Deposit exceeds the per-Safe cap for this market")]
+    SafeCapExceeded,
+    #[msg("The owner has not allowed the agent to use this market")]
+    ExecutorMarketNotAllowed,
+    #[msg("Too many markets in the owner's agent set")]
+    TooManyExecutorMarkets,
+    #[msg("Agent market set has a duplicate or an invalid share")]
+    InvalidExecutorMarkets,
+    #[msg("Migrate the legacy Kamino route before using its market")]
+    LegacyRouteNotMigrated,
+    #[msg("This Safe's Kamino route moved to its market position; use lend_deposit / lend_withdraw")]
+    LegacyRouteMigrated,
+    #[msg("Market registration is invalid")]
+    InvalidMarket,
+    #[msg("Withdrawing a non-USDC mint needs its receipt PDA as the last account")]
+    ReceiptProofMissing,
+    #[msg("This mint is a market receipt; exit through lend_withdraw")]
+    ReceiptUseLendWithdraw,
+    #[msg("The protocol minted no receipt for the deposit")]
+    NoReceiptMinted,
 }
 
 #[cfg(test)]

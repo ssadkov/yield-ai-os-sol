@@ -15,4 +15,5 @@ Cargo.lock
 *.tsbuildinfo
 # Tooling worktrees / scratch
 .claude/
+.worktrees/
 .vercel

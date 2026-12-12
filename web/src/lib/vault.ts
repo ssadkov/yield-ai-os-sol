@@ -232,7 +232,7 @@ export async function withdrawSpl(
 
   const ownerAta = await getAssociatedTokenAddress(mint, owner, false, resolvedTokenProgram);
   const vaultAta = await getAssociatedTokenAddress(mint, vaultPda, true, resolvedTokenProgram);
-  const extraAccounts =
+  let extraAccounts: AccountMeta[] =
     remainingAccounts ??
     (await resolveTransferHookAccounts({
       connection: provider.connection,
@@ -243,6 +243,12 @@ export async function withdrawSpl(
       amount,
       tokenProgram: resolvedTokenProgram,
     }));
+  // v3 program: a non-USDC mint must end with its empty ["receipt", mint] PDA, proving it is not
+  // a market receipt. The pre-v3 program forwards it to the token transfer, which ignores it.
+  if (!mint.equals(USDC_MINT)) {
+    const [receiptPda] = PublicKey.findProgramAddressSync([Buffer.from("receipt"), mint.toBuffer()], PROGRAM_ID);
+    extraAccounts = [...extraAccounts, { pubkey: receiptPda, isSigner: false, isWritable: false }];
+  }
 
   const sig = await program.methods
     .withdrawSpl(new BN(amount))

@@ -7,7 +7,10 @@ use super::*;
 use anchor_spl::associated_token::get_associated_token_address_with_program_id;
 
 pub const JUPITER_EARN_PROGRAM: Pubkey = pubkey!("jup3YeL8QhtSx1e253b2FDvsMNC87fDrgQZivbrndc9");
-/// Jupiter Lend Earn discriminators, from the `@jup-ag/lend` 0.1.9 IDL.
+/// Jupiter Lend Earn discriminators. Both match live mainnet instructions
+/// (deposit `4QgkAVL1…`, redeem `VyzuuCtow…` slot 480171668, 2026-12-11).
+/// `JUP_REDEEM` is not the docs' `withdraw` discriminator
+/// `[183, 18, 70, 156, 148, 109, 161, 34]`.
 const JUP_DEPOSIT: [u8; 8] = [242, 35, 198, 137, 82, 225, 242, 182];
 const JUP_REDEEM: [u8; 8] = [184, 12, 86, 149, 70, 196, 97, 225];
 pub const MAX_EXECUTOR_MARKETS: usize = 8;
@@ -168,7 +171,11 @@ pub fn withdraw_layout(kind: MarketKind, full: bool) -> Layout {
             signer: KV_USER, market: KV_VAULT_STATE,
             asset_ata: KV_WITHDRAW_USER_TOKEN_ATA, receipt_ata: KV_WITHDRAW_USER_SHARES_ATA,
         },
-        // signer, ownerTokenAccount (fToken), recipientTokenAccount (asset), lendingAdmin, lending, ... (18)
+        // signer, ownerTokenAccount (fToken), recipientTokenAccount (asset), lendingAdmin, lending, ... (18).
+        // Live redeem does not match IDL 0.1.9 at index 11: that slot and index 13 are the
+        // liquidity program `jupeiUmn…`, and index 12 is the liquidity account. The IDL puts
+        // `claim_account` at 11. This program does not read index 11; a client must copy a
+        // successful mainnet redeem, not the IDL.
         MarketKind::JupiterEarn => Layout {
             program: JUPITER_EARN_PROGRAM, discriminator: JUP_REDEEM, fixed: 18,
             signer: 0, market: 4, asset_ata: 2, receipt_ata: 1,

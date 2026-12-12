@@ -16,4 +16,5 @@ Cargo.lock
 # Tooling worktrees / scratch
 .claude/
 .worktrees/
+out-release/
 .vercel
